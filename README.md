@@ -6,6 +6,11 @@
 | <a href="docs/README.md"><b>Documentation</b></a> | <a href="recipe/README.md"><b>Recipe</b></a> | <a href="https://docs.google.com/presentation/d/16DMlDLmwtgYCktXiayoM3W36YsoPURq15g50OJ5Iv-8/edit?usp=sharing"><b>Slides</b></a> | <a href="https://deepwiki.com/vllm-project/afd-plugin"><b>DeepWiki</b></a> | <a href="https://discuss.vllm.ai"><b>User Forum</b></a> | <a href="https://vllm-dev.slack.com/archives/C0B4C1D84GG"><b>Developer Slack</b></a> | <a href="docs/assets/WeChat.png"><b>WeChat</b></a> |
 </p>
 
+## RackOCS fork
+
+This fork adds a DBO stream-ordering and send-buffer lifetime fix. See
+[the RackOCS notes](README.rackocs.md) for changes, validation, and build instructions.
+
 ## Overview
 
 **afd-plugin** is a [vLLM](https://github.com/vllm-project/vllm)

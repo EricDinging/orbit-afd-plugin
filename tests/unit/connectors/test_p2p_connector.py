@@ -104,6 +104,7 @@ def _fake_vllm_config(
             data_parallel_rank=data_parallel_rank,
             prefill_context_parallel_size=1,
             tensor_parallel_size=tensor_parallel_size,
+            enable_dbo=False,
         ),
     )
 
@@ -604,7 +605,9 @@ def test_p2p_group_ops_issue_transfers_inside_one_nccl_group(
     module, calls = registered_p2p_ops
     op_func = next(call["op_func"] for call in calls if call["op_name"] == op_name)
     communicator = _RecordingCommunicator()
-    monkeypatch.setitem(module._AFD_COMMUNICATORS, 7, communicator)
+    monkeypatch.setitem(
+        module._AFD_COMMUNICATORS, 7, module._P2pChannel(communicator, ())
+    )
     tensors = [SimpleNamespace(device="cuda:0") for _ in peers]
 
     op_func(tensors, peers, 7)
@@ -864,7 +867,9 @@ def test_p2p_subgroup_rendezvous_reuses_the_afd_world_store(
         module, "DefaultProcessGroupSwitcher", lambda *a, **k: nullcontext()
     )
     monkeypatch.setattr(module, "PyNcclCommunicator", lambda **kwargs: object())
-    monkeypatch.setattr(module, "_register_comm", lambda communicator: 0)
+    monkeypatch.setattr(
+        module, "_register_comm", lambda communicator, stage_streams=(): 0
+    )
     monkeypatch.setattr(module, "_register_p2p_custom_ops", lambda: None)
 
     connector = AFDConnectorFactory.create_connector(

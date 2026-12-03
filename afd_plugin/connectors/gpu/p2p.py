@@ -33,7 +33,8 @@ Control and data planes:
     connector exposes a ``control_plane``, each FFN-side step is driven by the
     arrival of a control-plane payload. The
     data path stays on the connector and uses
-    ``PyNcclCommunicator.send()`` / ``recv()`` on the current CUDA stream,
+    ``PyNcclCommunicator.send()`` / ``recv()`` on the current CUDA stream
+    (or a per-stage communication stream during native DBO),
     wrapped in the ``torch.ops.vllm.afd_p2p_send`` / ``afd_p2p_recv`` custom
     ops so transfers stay usable under ``torch.compile`` and CUDA graph
     capture. The FFN rank issues all of its receives for a layer/stage (one
@@ -82,6 +83,7 @@ from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import DPMetadata
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
 
 from afd_plugin.config import AFDConfig
 from afd_plugin.connectors.base import (
@@ -109,8 +111,22 @@ from afd_plugin.distributed import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-_AFD_COMMUNICATORS: dict[int, PyNcclCommunicator] = {}
+
+class _P2pChannel(NamedTuple):
+    communicator: PyNcclCommunicator
+    stage_streams: tuple[torch.cuda.Stream, ...]
+
+    def stream(self, tensor: torch.Tensor) -> torch.cuda.Stream:
+        # Resolve the live stage inside the custom op: compile can trace stage 0
+        # once and reuse that graph in both microbatch execution threads.
+        if self.stage_streams and dbo_enabled():
+            return self.stage_streams[dbo_current_ubatch_id()]
+        return torch.cuda.current_stream(tensor.device)
+
+
+_AFD_COMMUNICATORS: dict[int, _P2pChannel] = {}
 _INPUT_IDS_DTYPE = torch.int32
+_NUM_DBO_STAGES = 2
 _AFD_COMM_ID_COUNTER = 0
 _AFD_CUSTOM_OPS_REGISTERED = False
 
@@ -232,14 +248,17 @@ class P2pNcclAFDConnector(AFDConnectorBase):
         connector uninitialized. Safe to call repeatedly.
         """
         self.control_plane.close()
+        # Keep owned streams alive until both communicators are destroyed.
+        channels = []
         for comm_id in (self.a2e_comm_id, self.e2a_comm_id):
             if comm_id is not None:
-                _AFD_COMMUNICATORS.pop(comm_id, None)
+                channels.append(_AFD_COMMUNICATORS.pop(comm_id, None))
         self.a2e_comm_id = self.e2a_comm_id = None
         for communicator in (self.a2e_pynccl, self.e2a_pynccl):
             if communicator is not None:
                 communicator.destroy()
         self.a2e_pynccl = self.e2a_pynccl = None
+        channels.clear()
         self._initialized = False
 
     def init_afd_connector(self) -> None:
@@ -292,16 +311,28 @@ class P2pNcclAFDConnector(AFDConnectorBase):
                 store=subgroup_store,
             )
             self.e2a_group = self.a2e_group
+            # Native DBO shares a compute stream between microbatches. Keeping
+            # both sends on it can block result 0 behind send 1, while FFN waits
+            # for result 0 to be received before it receives input 1.
+            stage_streams = ()
+            if (
+                self.afd_config.role == "attention"
+                and self.vllm_config.parallel_config.enable_dbo
+            ):
+                stage_streams = tuple(
+                    torch.cuda.Stream(device=self.local_rank)
+                    for _ in range(_NUM_DBO_STAGES)
+                )
             self.a2e_pynccl = PyNcclCommunicator(
                 group=self.a2e_group,
                 device=self.local_rank,
             )
-            self.a2e_comm_id = _register_comm(self.a2e_pynccl)
+            self.a2e_comm_id = _register_comm(self.a2e_pynccl, stage_streams)
             self.e2a_pynccl = PyNcclCommunicator(
                 group=self.e2a_group,
                 device=self.local_rank,
             )
-            self.e2a_comm_id = _register_comm(self.e2a_pynccl)
+            self.e2a_comm_id = _register_comm(self.e2a_pynccl, stage_streams)
 
         if self.mapping.participates_in_dp_metadata_group:
             self.p2p_pg = init_afd_process_group(
@@ -980,7 +1011,10 @@ def _num_tokens_for_attention_rank(
     return max(1, fallback)
 
 
-def _register_comm(communicator: PyNcclCommunicator) -> int:
+def _register_comm(
+    communicator: PyNcclCommunicator,
+    stage_streams: tuple[torch.cuda.Stream, ...] = (),
+) -> int:
     """Register a communicator for the P2P custom ops and return its id.
 
     Custom ops cannot capture Python objects, so send/recv ops look
@@ -989,7 +1023,7 @@ def _register_comm(communicator: PyNcclCommunicator) -> int:
     global _AFD_COMM_ID_COUNTER
 
     comm_id = _AFD_COMM_ID_COUNTER
-    _AFD_COMMUNICATORS[comm_id] = communicator
+    _AFD_COMMUNICATORS[comm_id] = _P2pChannel(communicator, stage_streams)
     _AFD_COMM_ID_COUNTER += 1
     return comm_id
 
@@ -1014,14 +1048,22 @@ def _register_p2p_custom_ops() -> None:
         dst: int,
         comm_id: int,
     ) -> None:
-        communicator = _AFD_COMMUNICATORS.get(comm_id)
-        if communicator is None:
+        channel = _AFD_COMMUNICATORS.get(comm_id)
+        if channel is None:
             raise RuntimeError(f"AFD communicator id {comm_id} is not registered")
-        communicator.send(
-            tensor,
-            dst,
-            stream=torch.cuda.current_stream(tensor.device),
-        )
+        communicator = channel.communicator
+        current = torch.cuda.current_stream(tensor.device)
+        stream = channel.stream(tensor)
+        if stream != current:
+            # Preserve current-stream send semantics: callers and Inductor may
+            # overwrite/reuse the input after this op. record_stream alone only
+            # protects allocator lifetime, not later writes to live storage.
+            tensor = tensor.clone()
+            stream.wait_stream(current)
+        communicator.send(tensor, dst, stream=stream)
+        if stream != current:
+            # This private buffer must outlive the asynchronous NCCL read.
+            tensor.record_stream(stream)
         return None
 
     def afd_p2p_send_fake(
@@ -1036,14 +1078,20 @@ def _register_p2p_custom_ops() -> None:
         src: int,
         comm_id: int,
     ) -> None:
-        communicator = _AFD_COMMUNICATORS.get(comm_id)
-        if communicator is None:
+        channel = _AFD_COMMUNICATORS.get(comm_id)
+        if channel is None:
             raise RuntimeError(f"AFD communicator id {comm_id} is not registered")
-        communicator.recv(
-            out,
-            src,
-            stream=torch.cuda.current_stream(out.device),
-        )
+        communicator = channel.communicator
+        current = torch.cuda.current_stream(out.device)
+        stream = channel.stream(out)
+        if stream != current:
+            # A reused output buffer may still have consumers on the caller's
+            # stream. Join its prior work before overwriting the storage.
+            stream.wait_stream(current)
+        communicator.recv(out, src, stream=stream)
+        if stream != current:
+            current.wait_stream(stream)
+            out.record_stream(stream)
 
     def afd_p2p_recv_fake(
         out: torch.Tensor,
@@ -1057,9 +1105,10 @@ def _register_p2p_custom_ops() -> None:
         dsts: list[int],
         comm_id: int,
     ) -> None:
-        communicator = _AFD_COMMUNICATORS.get(comm_id)
-        if communicator is None:
+        channel = _AFD_COMMUNICATORS.get(comm_id)
+        if channel is None:
             raise RuntimeError(f"AFD communicator id {comm_id} is not registered")
+        communicator = channel.communicator
         stream = torch.cuda.current_stream(tensors[0].device)
         communicator.group_start()
         for tensor, dst in zip(tensors, dsts, strict=True):
@@ -1078,9 +1127,10 @@ def _register_p2p_custom_ops() -> None:
         srcs: list[int],
         comm_id: int,
     ) -> None:
-        communicator = _AFD_COMMUNICATORS.get(comm_id)
-        if communicator is None:
+        channel = _AFD_COMMUNICATORS.get(comm_id)
+        if channel is None:
             raise RuntimeError(f"AFD communicator id {comm_id} is not registered")
+        communicator = channel.communicator
         stream = torch.cuda.current_stream(outs[0].device)
         communicator.group_start()
         for out, src in zip(outs, srcs, strict=True):
